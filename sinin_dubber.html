@@ -378,7 +378,7 @@
             nisayEndpoint: 'https://api.nisay.ai/v1/translate',
             nisayKey: '',
             nisayModel: 'nisay-khmer-pro',
-            geminiModel: 'gemini-2.5-flash',
+            geminiModel: 'gemini-helium',
             voice: 'piseth',
             speed: 1.05,
             storyPreset: 'natural',
@@ -392,20 +392,72 @@
             drama: 'សូមបកប្រែដោយប្រើពាក្យមនោសញ្ចេតនា ជ្រាលជ្រៅ ស័ក្តិសមនឹងភាពយន្តដ្រាម៉ា។'
         };
 
+        const ALLOWED_GEMINI_MODELS = ['gemini-helium', 'gemini-4-neon', 'gemini-3.5-flash-lite'];
+
         function loadAiConfig() {
             try {
                 const raw = localStorage.getItem(AI_CONFIG_KEY);
                 if (!raw) return DEFAULT_AI_CONFIG;
                 const parsed = JSON.parse(raw);
+                const model = ALLOWED_GEMINI_MODELS.includes(parsed.geminiModel)
+                    ? parsed.geminiModel
+                    : DEFAULT_AI_CONFIG.geminiModel;
                 return {
                     ...DEFAULT_AI_CONFIG,
                     ...parsed,
+                    geminiModel: model,
                     accounts: Array.isArray(parsed.accounts) ? parsed.accounts : DEFAULT_AI_CONFIG.accounts,
                     routerKeys: Array.isArray(parsed.routerKeys) ? parsed.routerKeys : DEFAULT_AI_CONFIG.routerKeys
                 };
             } catch {
                 return DEFAULT_AI_CONFIG;
             }
+        }
+
+        /* ---------- Real Gemini Interactions API REST helper (v1) ---------- */
+        async function callGeminiInteractions({ apiKey, model, systemInstruction, input }) {
+            const body = {
+                model: model || 'gemini-helium',
+                input,
+                store: false
+            };
+            if (systemInstruction) body.system_instruction = systemInstruction;
+
+            const resp = await fetch('https://generativelanguage.googleapis.com/v1/interactions', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey
+                },
+                body: JSON.stringify(body)
+            });
+
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                const msg = data?.error?.message || `HTTP ${resp.status} ${resp.statusText}`;
+                throw new Error(msg);
+            }
+
+            const steps = Array.isArray(data.steps) ? data.steps : [];
+            const outputParts = [];
+            for (let i = steps.length - 1; i >= 0; i--) {
+                const step = steps[i];
+                if (step.type === 'model_output' && Array.isArray(step.content)) {
+                    const texts = step.content.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => c.text);
+                    if (texts.length) {
+                        outputParts.unshift(...texts);
+                        break;
+                    }
+                }
+            }
+            const text = outputParts.join('').trim();
+            if (!text) {
+                throw new Error('Empty response from Gemini Interactions API');
+            }
+            return {
+                text,
+                totalTokens: data?.usage?.total_tokens || 0
+            };
         }
 
         function DubCraftSettingsPanel({
@@ -839,17 +891,39 @@
                                                 <div>
                                                     <label className="block text-slate-300 mb-1">ម៉ូដែល Gemini</label>
                                                     <select value={aiConfig.geminiModel} onChange={(e) => updateConfig({ geminiModel: e.target.value })} className="dc-input">
-                                                        <option value="gemini-2.5-flash">gemini-2.5-flash (ណែនាំ · លឿន)</option>
-                                                        <option value="gemini-2.5-pro">gemini-2.5-pro (គុណភាពខ្ពស់)</option>
-                                                        <option value="gemini-1.5-pro">gemini-1.5-pro</option>
+                                                        <option value="gemini-helium">gemini-helium (ណែនាំ · លឿន & សន្សំ Token)</option>
+                                                        <option value="gemini-4-neon">gemini-4-neon (គុណភាពខ្ពស់)</option>
+                                                        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (សន្សំបំផុត)</option>
                                                     </select>
                                                 </div>
-                                                <button type="button" onClick={() => {
-                                                    onSaveApiKey(apiKey);
-                                                    setTestResult({ ok: Boolean(apiKey), text: apiKey ? `✓ បានរក្សាទុក Gemini API Key (${aiConfig.geminiModel})` : '⚠ សូមបញ្ចូល API Key ជាមុនសិន' });
-                                                    addLog(apiKey ? `✓ បានរក្សាទុក Gemini API Key (${aiConfig.geminiModel})` : '⚠ Gemini API Key នៅទទេ', apiKey ? 'success' : 'warning');
-                                                }} className="dc-btn-purple">
-                                                    <span>🧠 រក្សាទុក & Test Gemini API</span>
+                                                <button type="button" disabled={isTesting} onClick={async () => {
+                                                    const trimmedKey = apiKey.trim();
+                                                    onSaveApiKey(trimmedKey);
+                                                    if (!trimmedKey) {
+                                                        setTestResult({ ok: false, text: '⚠ សូមបញ្ចូល API Key ជាមុនសិន' });
+                                                        addLog('⚠ Gemini API Key នៅទទេ', 'warning');
+                                                        return;
+                                                    }
+                                                    setIsTesting(true);
+                                                    const t0 = performance.now();
+                                                    try {
+                                                        const res = await callGeminiInteractions({
+                                                            apiKey: trimmedKey,
+                                                            model: aiConfig.geminiModel,
+                                                            input: 'Reply with OK in Khmer.'
+                                                        });
+                                                        const ms = Math.round(performance.now() - t0);
+                                                        const preview = res.text.trim().slice(0, 40) || 'OK';
+                                                        setTestResult({ ok: true, text: `✓ ភ្ជាប់ Gemini API ជោគជ័យ (${aiConfig.geminiModel} · ${ms} ms) — ${preview}` });
+                                                        addLog(`✓ Gemini API Test OK (${aiConfig.geminiModel}, ${ms} ms): ${preview}`, 'success');
+                                                    } catch (err) {
+                                                        setTestResult({ ok: false, text: `❌ Gemini API Error: ${err.message || err}` });
+                                                        addLog(`❌ Gemini API Test Failed: ${err.message || err}`, 'warning');
+                                                    } finally {
+                                                        setIsTesting(false);
+                                                    }
+                                                }} className="dc-btn-purple disabled:opacity-60">
+                                                    <span>{isTesting ? 'កំពុង Test Gemini API...' : '🧠 រក្សាទុក & Test Gemini API'}</span>
                                                 </button>
                                             </div>
                                         )}
@@ -1142,7 +1216,59 @@
                 [1500, "កំពុងបំបែក speakers និង timing...", "info"],
                 [3000, "✓ Transcription រួចរាល់", "success"]
             ]);
-            const handleTranslate = () => {
+            const handleTranslate = async () => {
+                if (isBusy) return;
+
+                if (aiConfig.activeEngine === 'gemini') {
+                    const trimmedKey = apiKey.trim();
+                    if (!trimmedKey) {
+                        addLog("⚠ សូមបញ្ចូល Google Gemini API Key នៅក្នុង AI Settings → Gemini API ជាមុនសិន", "warning");
+                        setShowApiModal(true);
+                        return;
+                    }
+                    if (!segments.length) {
+                        addLog("⚠ គ្មាន Segment សម្រាប់បកប្រែទេ", "warning");
+                        return;
+                    }
+                    setIsBusy(true);
+                    const startedAt = performance.now();
+                    const model = aiConfig.geminiModel || 'gemini-helium';
+                    addLog(`🌐 កំពុងហៅ Gemini Interactions API (${model}) សម្រាប់ ${segments.length} segments...`, "system");
+                    try {
+                        const payload = segments.map(s => ({ id: s.id, text: s.text }));
+                        const systemPrompt = `${aiConfig.storyPrompt}\n\nសូមបកប្រែអត្ថបទទាំងអស់ខាងក្រោមជាភាសាខ្មែរធម្មជាតិ។ ឆ្លើយតបតែ JSON array ប៉ុណ្ណោះ ដោយគ្មានអត្ថបទបន្ថែម ឬ markdown fences។ ទម្រង់៖ [{"id": number, "text": "translated khmer"}]`;
+                        const res = await callGeminiInteractions({
+                            apiKey: trimmedKey,
+                            model,
+                            systemInstruction: systemPrompt,
+                            input: JSON.stringify(payload)
+                        });
+                        const cleaned = res.text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+                        const translated = JSON.parse(cleaned);
+                        if (!Array.isArray(translated)) {
+                            throw new Error('Response is not a JSON array');
+                        }
+                        const map = new Map(translated.map(item => [Number(item.id), String(item.text || '')]));
+                        let updatedCount = 0;
+                        setSegments(prev => prev.map(s => {
+                            const nextText = map.get(Number(s.id));
+                            if (nextText !== undefined && nextText.trim()) {
+                                updatedCount++;
+                                return { ...s, text: nextText.trim(), status: "Synced" };
+                            }
+                            return s;
+                        }));
+                        const ms = Math.round(performance.now() - startedAt);
+                        const tokInfo = res.totalTokens ? ` · ${res.totalTokens} tokens` : '';
+                        addLog(`✓ បកប្រែរួចរាល់ ${updatedCount}/${segments.length} segments (${ms} ms${tokInfo})`, "success");
+                    } catch (err) {
+                        addLog(`❌ Gemini API Error: ${err.message || err}`, "warning");
+                    } finally {
+                        setIsBusy(false);
+                    }
+                    return;
+                }
+
                 let engineDesc = activeEngineLabel;
                 if (aiConfig.activeEngine === 'web' && aiConfig.accounts.length > 0) {
                     const idx = aiConfig.rotationMode === 'Round-Robin' ? (aiConfig.roundRobinIdx % aiConfig.accounts.length) : 0;
@@ -1155,7 +1281,7 @@
                     }));
                 }
                 runPipeline([
-                    [100, `🌐 ចាប់ផ្តើម ${engineDesc} Khmer translation pipeline...`, "system"],
+                    [100, `🌐 ចាប់ផ្តើម ${engineDesc} Khmer translation pipeline (Simulation)...`, "system"],
                     [1200, "កំពុងវិភាគពាក្យគួរសមខ្មែរ និងសម្លេងនិយាយ...", "info"],
                     [2400, "RVC Synthesis: កំពុងបង្កើតសំឡេងប្រុស/ស្រីធម្មជាតិ...", "info"],
                     [3500, "✓ ការបកប្រែ និង voice sync រួចរាល់", "success"]
